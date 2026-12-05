@@ -8,6 +8,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -21,7 +22,9 @@ from kiosk_lib import (
     UI_PID_FILE,
     log,
     parse_until,
+    pid_runs,
     read_json,
+    restore_target,
     start_caffeinate,
     stop_pidfile,
     to_url,
@@ -35,15 +38,11 @@ UI_SCRIPT = HERE / "kiosk_ui.py"
 PY = sys.executable
 
 
+RESTORE_EVERY_S = 15
+
+
 def _ui_alive() -> bool:
-    if not UI_PID_FILE.exists():
-        return False
-    try:
-        pid = int(UI_PID_FILE.read_text().strip())
-        os.kill(pid, 0)
-        return True
-    except (ValueError, OSError):
-        return False
+    return pid_runs(UI_PID_FILE, UI_SCRIPT.name)
 
 
 def _ensure_ui() -> None:
@@ -68,6 +67,26 @@ def _push_cmd(action: str, **extra) -> dict:
     cmd = {"action": action, "ts": time.time(), **extra}
     write_json(CMD_FILE, cmd)
     return cmd
+
+
+def _keep_showing() -> None:
+    """Put the last page back whenever the UI process is missing: at login (after a reboot or
+    power cut nobody runs `show` again) and after the UI dies. `clear` and --until stop it."""
+    while True:
+        try:
+            state = read_json(STATE_FILE, {"showing": False})
+            target = restore_target(state, time.time())
+            if target and not _ui_alive():
+                url, local = target
+                until = state.get("until")
+                log(f"restore {url}")
+                wake_display()
+                start_caffeinate(None if not until else max(1, int(until - time.time())))
+                _ensure_ui()
+                _push_cmd("show", url=url, local=local, until=until)
+        except Exception as exc:  # noqa: BLE001 - this loop must outlive any one bad pass
+            log(f"restore failed: {exc!r}")
+        time.sleep(RESTORE_EVERY_S)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -155,6 +174,7 @@ class Handler(BaseHTTPRequestHandler):
             state = {
                 "showing": True,
                 "url": url,
+                "local": local,
                 "until": until,
                 "until_human": time.strftime("%H:%M", time.localtime(until)) if until else None,
             }
@@ -197,6 +217,7 @@ def main() -> None:
     httpd = ThreadingUnixHTTPServer(str(SOCK_PATH), Handler)
     os.chmod(SOCK_PATH, 0o600)
     log(f"listening on unix:{SOCK_PATH}")
+    threading.Thread(target=_keep_showing, name="keep-showing", daemon=True).start()
     httpd.serve_forever()
 
 

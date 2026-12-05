@@ -6,7 +6,7 @@ import json
 import os
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 STATE_DIR = Path.home() / ".local" / "state" / "mac-kiosk-display"
 CMD_FILE = STATE_DIR / "cmd.json"
@@ -67,6 +67,36 @@ def to_url(raw: str) -> tuple[str, str | None]:
     if not Path(path).exists():
         raise FileNotFoundError(path)
     return Path(path).as_uri(), path
+
+
+def restore_target(state: dict, now: float) -> tuple[str, str | None] | None:
+    """What to put back on screen after a restart (login after a power cut, a crashed UI):
+    the last shown page, unless it was cleared or its --until has passed."""
+    url = state.get("url")
+    if not state.get("showing") or not url:
+        return None
+    until = state.get("until")
+    if until and now >= float(until):
+        return None
+    local = state.get("local")
+    if not local and urlparse(url).scheme == "file":
+        local = unquote(urlparse(url).path)
+    return url, local
+
+
+def pid_runs(path: Path, needle: str) -> bool:
+    """True if the pid in `path` is alive and its command line contains `needle`. A bare
+    kill(pid, 0) is not enough: after a reboot the stale pid can belong to anything."""
+    import subprocess
+
+    try:
+        pid = int(path.read_text().strip())
+    except (OSError, ValueError):
+        return False
+    out = subprocess.run(
+        ["/bin/ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, check=False
+    ).stdout
+    return needle in out
 
 
 def stop_pidfile(path: Path) -> None:

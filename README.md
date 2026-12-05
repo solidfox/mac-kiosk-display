@@ -45,6 +45,12 @@ ssh the-mac 'kiosk-ctl show https://example.com --until tonight'
 `--until` accepts `tonight` (23:59 local), `HH:MM`, unix seconds, or a duration
 in seconds. Display sleep is held with `caffeinate` until then.
 
+A shown page survives restarts. The server checks every 15 s and, if the UI process
+is missing, shows the last page again: at login after a reboot or power cut, or after
+the UI crashes. `clear` or an expired `--until` stops that. For a wall display that
+must come back after a blackout, also set `sudo pmset -a autorestart 1` and auto-login
+(which FileVault rules out).
+
 ## HTTP (Unix socket)
 
 Socket: `~/.local/state/mac-kiosk-display/kiosk.sock`

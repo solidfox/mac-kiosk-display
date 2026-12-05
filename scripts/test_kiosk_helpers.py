@@ -11,6 +11,28 @@ mod = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(mod)
 
 
+class RestoreTargetTests(unittest.TestCase):
+    def test_restores_open_ended_page(self):
+        state = {"showing": True, "url": "file:///Users/x/k%20d/index.html", "until": None}
+        self.assertEqual(
+            mod.restore_target(state, time.time()),
+            ("file:///Users/x/k%20d/index.html", "/Users/x/k d/index.html"),
+        )
+
+    def test_keeps_stored_local_path(self):
+        state = {"showing": True, "url": "file:///a/b.html", "local": "/a/b.html"}
+        self.assertEqual(mod.restore_target(state, 0), ("file:///a/b.html", "/a/b.html"))
+
+    def test_remote_url_has_no_local(self):
+        state = {"showing": True, "url": "https://example.com/"}
+        self.assertEqual(mod.restore_target(state, 0), ("https://example.com/", None))
+
+    def test_cleared_or_expired_is_not_restored(self):
+        self.assertIsNone(mod.restore_target({"showing": False}, 0))
+        self.assertIsNone(mod.restore_target({"showing": True, "url": "https://e/", "until": 100}, 100))
+        self.assertIsNotNone(mod.restore_target({"showing": True, "url": "https://e/", "until": 100}, 99))
+
+
 class ParseUntilTests(unittest.TestCase):
     def test_tonight_is_today_2359(self):
         ts = mod.parse_until("tonight")
