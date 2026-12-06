@@ -15,8 +15,10 @@ from AppKit import (
     NSTimer,
     NSWindow,
     NSWindowStyleMaskBorderless,
-    NSApplicationPresentationHideDock,
-    NSApplicationPresentationHideMenuBar,
+    NSApplicationPresentationAutoHideDock,
+    NSApplicationPresentationAutoHideMenuBar,
+    NSMenu,
+    NSMenuItem,
 )
 import objc
 from Foundation import NSObject, NSURL, NSURLRequest
@@ -27,19 +29,36 @@ from kiosk_lib import (
     CMD_FILE,
     DISPLAY_FILE,
     STATE_FILE,
+    CAFF_PID_FILE,
+    front_idle_s,
+    hid_idle_seconds,
     log,
+    other_display_assertion,
     read_json,
     sleep_display,
     wake_display,
     write_json,
 )
 
-SCREENSAVER_LEVEL = 1000
+APP_NAME = "Kiosk"
+# Someone at the Mac: the page may not sleep the panel under them.
+USER_ACTIVE_S = 120
+# How often the UI checks whether it should come back to the front (an ioreg call each time).
+FRONT_CHECK_S = 2
 APPS = ("Preview", "Safari", "System Settings", "Google Chrome", "Chromium")
 # A page that asked for the panel to sleep must say so again within this time, or the panel
 # wakes on its own: a wedged page never leaves the kitchen dark.
 DISPLAY_OFF_RENEW_S = 15 * 60
 BRIDGE_NAME = "kiosk"  # window.webkit.messageHandlers.kiosk.postMessage({display: "on"|"off"})
+
+
+class KioskWindow(NSWindow):
+    # Borderless windows refuse key and main status by default, so clicks and key shortcuts would miss them.
+    def canBecomeKeyWindow(self):
+        return True
+
+    def canBecomeMainWindow(self):
+        return True
 
 
 class KioskUI(NSObject, protocols=[objc.protocolNamed("WKScriptMessageHandler")]):
@@ -48,18 +67,20 @@ class KioskUI(NSObject, protocols=[objc.protocolNamed("WKScriptMessageHandler")]
     last_ts = 0.0
     display_on = True
     display_asked_at = 0.0
+    front_checked_at = 0.0
 
     def applicationDidFinishLaunching_(self, _n):
         screen = NSScreen.mainScreen().frame()
-        win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        win = KioskWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             screen, NSWindowStyleMaskBorderless, NSBackingStoreBuffered, False
         )
         win.setTitle_("Kiosk Display")
         win.setOpaque_(True)
         win.setBackgroundColor_(NSColor.blackColor())
         win.setReleasedWhenClosed_(False)
-        win.setCollectionBehavior_(1 << 0)
-        win.setLevel_(SCREENSAVER_LEVEL)
+        # A normal window: other apps (Cmd-Tab, Dock, Mission Control) come in front of it, and
+        # a click or the Dock icon brings it back. It used to sit at the screen saver level on
+        # every Space, which no other app could cover.
         win.orderOut_(None)
         config = WKWebViewConfiguration.alloc().init()
         config.userContentController().addScriptMessageHandler_name_(self, BRIDGE_NAME)
@@ -70,7 +91,68 @@ class KioskUI(NSObject, protocols=[objc.protocolNamed("WKScriptMessageHandler")]
         NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
             0.25, self, "tick:", None, True
         )
+        self._install_menu()
         log("ui ready")
+
+    def _install_menu(self):
+        app = NSApplication.sharedApplication()
+        bar = NSMenu.alloc().init()
+        item = NSMenuItem.alloc().init()
+        bar.addItem_(item)
+        menu = NSMenu.alloc().initWithTitle_(APP_NAME)
+        # No Quit item: the kiosk goes to the back, not away (a quit from the Dock comes back
+        # within 15 s through the server, like a crash).
+        menu.addItemWithTitle_action_keyEquivalent_(f"Hide {APP_NAME}", "hide:", "h")
+        item.setSubmenu_(menu)
+        app.setMainMenu_(bar)
+
+    # ---- someone at the Mac: other apps may come in front; the page returns when they stop ----
+    def applicationShouldHandleReopen_hasVisibleWindows_(self, _app, _visible):
+        if read_json(STATE_FILE, {}).get("showing"):
+            self._bring_front()
+        return True
+
+    def _bring_front(self):
+        screen = self.window.screen() or NSScreen.mainScreen()
+        self.window.setFrame_display_(screen.frame(), True)
+        # orderFrontRegardless: macOS 14+ may refuse to activate a background app (at login, or
+        # coming back after idle), and the page must still end up in front.
+        self.window.orderFrontRegardless()
+        self.window.makeKeyAndOrderFront_(None)
+        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+
+    def applicationDidBecomeActive_(self, _n):
+        # Dock and menu bar hide only while the kiosk is in front, and slide in at the edges.
+        NSApplication.sharedApplication().setPresentationOptions_(
+            NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar
+        )
+
+    def _own_pids(self) -> set[int]:
+        pids = {os.getpid()}
+        try:
+            pids.add(int(CAFF_PID_FILE.read_text().strip()))
+        except (OSError, ValueError):
+            pass
+        return pids
+
+    def _someone_watching(self) -> bool:
+        """Another app keeps the display awake (a video playing): passive use, not idle."""
+        return other_display_assertion(self._own_pids())
+
+    def _front_watchdog(self):
+        """Another app in front and no keyboard or mouse input for front_idle_s: page back."""
+        now = time.time()
+        if now - self.front_checked_at < FRONT_CHECK_S:
+            return
+        self.front_checked_at = now
+        app = NSApplication.sharedApplication()
+        if app.isActive() or not read_json(STATE_FILE, {}).get("showing"):
+            return
+        idle = hid_idle_seconds()
+        if idle is None or idle < front_idle_s() or self._someone_watching():
+            return
+        log(f"no input for {idle:.0f}s: page back in front")
+        self._bring_front()
 
     def tick_(self, _t):
         cmd = read_json(CMD_FILE, {})
@@ -78,6 +160,7 @@ class KioskUI(NSObject, protocols=[objc.protocolNamed("WKScriptMessageHandler")]
         if ts <= self.last_ts:
             self._maybe_expire()
             self._display_watchdog()
+            self._front_watchdog()
             return
         self.last_ts = ts
         action = cmd.get("action")
@@ -109,6 +192,14 @@ class KioskUI(NSObject, protocols=[objc.protocolNamed("WKScriptMessageHandler")]
             log(f"bridge ignored {body!r}")
             return
         why = "".join(ch for ch in str(body.get("why", ""))[:120] if ch.isprintable())
+        if want == "off":
+            idle = hid_idle_seconds()
+            if idle is not None and idle < USER_ACTIVE_S:
+                log(f"display off ignored: someone used the Mac {idle:.0f}s ago")
+                return
+            if self._someone_watching():
+                log("display off ignored: another app keeps the display awake")
+                return
         self.set_display(want == "on", "page", why=why)
 
     def set_display(self, on: bool, by: str, why: str = ""):
@@ -151,15 +242,7 @@ class KioskUI(NSObject, protocols=[objc.protocolNamed("WKScriptMessageHandler")]
             self.webview.loadRequest_(
                 NSURLRequest.requestWithURL_(NSURL.URLWithString_(url))
             )
-        screen = self.window.screen() or NSScreen.mainScreen()
-        self.window.setFrame_display_(screen.frame(), True)
-        self.window.setLevel_(SCREENSAVER_LEVEL)
-        self.window.orderFrontRegardless()
-        self.window.makeKeyAndOrderFront_(None)
-        NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
-        NSApplication.sharedApplication().setPresentationOptions_(
-            NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar
-        )
+        self._bring_front()
 
     def clear_(self, _n):
         self.set_display(True, "clear")
@@ -216,6 +299,12 @@ def main() -> None:
 
     UI_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
     UI_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    from Foundation import NSBundle
+
+    # Dock, Cmd-Tab and the menu say "Kiosk", not "Python".
+    info = NSBundle.mainBundle().localizedInfoDictionary() or NSBundle.mainBundle().infoDictionary()
+    if info is not None:
+        info["CFBundleName"] = APP_NAME
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(0)
     delegate = KioskUI.alloc().init()

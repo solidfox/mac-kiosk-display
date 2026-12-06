@@ -39,6 +39,9 @@ PY = sys.executable
 
 
 RESTORE_EVERY_S = 15
+# show, clear and the restore loop each read and then act on state.json; without this a restore
+# that read "showing" could push its show just after a clear (seen 2026-12-06).
+STATE_LOCK = threading.Lock()
 
 
 def _ui_alive() -> bool:
@@ -71,22 +74,28 @@ def _push_cmd(action: str, **extra) -> dict:
 
 def _keep_showing() -> None:
     """Put the last page back whenever the UI process is missing: at login (after a reboot or
-    power cut nobody runs `show` again) and after the UI dies. `clear` and --until stop it."""
+    power cut nobody runs `show` again) and after the UI dies or is quit. `clear` and --until
+    stop it."""
     while True:
         try:
-            state = read_json(STATE_FILE, {"showing": False})
-            target = restore_target(state, time.time())
-            if target and not _ui_alive():
-                url, local = target
-                until = state.get("until")
-                log(f"restore {url}")
-                wake_display()
-                start_caffeinate(None if not until else max(1, int(until - time.time())))
-                _ensure_ui()
-                _push_cmd("show", url=url, local=local, until=until)
+            with STATE_LOCK:
+                _restore_once()
         except Exception as exc:  # noqa: BLE001 - this loop must outlive any one bad pass
             log(f"restore failed: {exc!r}")
         time.sleep(RESTORE_EVERY_S)
+
+
+def _restore_once() -> None:
+    state = read_json(STATE_FILE, {"showing": False})
+    target = restore_target(state, time.time())
+    if target and not _ui_alive():
+        url, local = target
+        until = state.get("until")
+        log(f"restore {url}")
+        wake_display()
+        start_caffeinate(None if not until else max(1, int(until - time.time())))
+        _ensure_ui()
+        _push_cmd("show", url=url, local=local, until=until)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -155,6 +164,26 @@ class Handler(BaseHTTPRequestHandler):
             _push_cmd("display", on=on, by="ctl")
             self._json(200, {"ok": True, "display": {"on": on}})
             return
+        if self.path in ("/show", "/clear"):
+            with STATE_LOCK:
+                self._show_or_clear(data)
+            return
+        if self.path == "/dismiss":
+            _ensure_ui()
+            _push_cmd("dismiss")
+            self._json(200, {"ok": True, "dismiss": "queued"})
+            return
+        if self.path == "/snapshot":
+            dest = data.get("path") or str(
+                Path.home() / ".local/state/mac-kiosk-display/webview.png"
+            )
+            _ensure_ui()
+            _push_cmd("snapshot", path=dest)
+            self._json(200, {"ok": True, "path": dest})
+            return
+        self._json(404, {"error": "not_found"})
+
+    def _show_or_clear(self, data: dict) -> None:
         if self.path == "/show":
             target = data.get("url") or data.get("path") or data.get("file")
             if not target:
@@ -188,21 +217,6 @@ class Handler(BaseHTTPRequestHandler):
             write_json(STATE_FILE, {"showing": False})
             log("clear")
             self._json(200, {"showing": False})
-            return
-        if self.path == "/dismiss":
-            _ensure_ui()
-            _push_cmd("dismiss")
-            self._json(200, {"ok": True, "dismiss": "queued"})
-            return
-        if self.path == "/snapshot":
-            dest = data.get("path") or str(
-                Path.home() / ".local/state/mac-kiosk-display/webview.png"
-            )
-            _ensure_ui()
-            _push_cmd("snapshot", path=dest)
-            self._json(200, {"ok": True, "path": dest})
-            return
-        self._json(404, {"error": "not_found"})
 
 
 def main() -> None:

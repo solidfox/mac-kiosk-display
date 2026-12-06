@@ -33,6 +33,25 @@ class RestoreTargetTests(unittest.TestCase):
         self.assertIsNotNone(mod.restore_target({"showing": True, "url": "https://e/", "until": 100}, 99))
 
 
+ASSERTIONS = """Listed by owning process:
+   pid 189(coreaudiod): [0x00000088000181ee] 15:09:37 PreventUserIdleSystemSleep named: "audio"
+   pid 3128(caffeinate): [0x0000d56a00108dd4] 12:00:01 PreventUserIdleDisplaySleep named: "caffeinate command-line tool"
+   pid 114(powerd): [0x0000d56a00108dd3] 00:00:58 InternalPreventDisplaySleep named: "delayDisplayOff"
+"""
+VIDEO = '   pid 777(Music): [0x0000d56a00108dd5] 00:01:00 PreventUserIdleDisplaySleep named: "Playing video"\n'
+
+
+class DisplayAssertionTests(unittest.TestCase):
+    def test_own_caffeinate_does_not_count(self):
+        self.assertFalse(mod.display_held_by_others(ASSERTIONS, {3128}))
+
+    def test_other_app_keeping_the_display_awake_counts(self):
+        self.assertTrue(mod.display_held_by_others(ASSERTIONS + VIDEO, {3128}))
+
+    def test_system_sleep_and_internal_assertions_do_not_count(self):
+        self.assertFalse(mod.display_held_by_others(ASSERTIONS.replace("3128", "1"), {1}))
+
+
 class ParseUntilTests(unittest.TestCase):
     def test_tonight_is_today_2359(self):
         ts = mod.parse_until("tonight")

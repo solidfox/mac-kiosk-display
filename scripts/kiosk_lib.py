@@ -15,6 +15,14 @@ UI_PID_FILE = STATE_DIR / "ui.pid"
 CAFF_PID_FILE = STATE_DIR / "caffeinate.pid"
 SOCK_PATH = STATE_DIR / "kiosk.sock"
 DISPLAY_FILE = STATE_DIR / "display.json"
+# Optional settings, e.g. {"front_idle_s": 60}.
+CONFIG_FILE = STATE_DIR / "config.json"
+# Another app in front and no keyboard or mouse input for this long: the page comes back.
+FRONT_IDLE_S = 20
+
+
+def front_idle_s() -> float:
+    return float(read_json(CONFIG_FILE, {}).get("front_idle_s") or FRONT_IDLE_S)
 
 
 def log(msg: str) -> None:
@@ -82,6 +90,40 @@ def restore_target(state: dict, now: float) -> tuple[str, str | None] | None:
     if not local and urlparse(url).scheme == "file":
         local = unquote(urlparse(url).path)
     return url, local
+
+
+def hid_idle_seconds() -> float | None:
+    """Seconds since the last keyboard or mouse input (IOHIDSystem HIDIdleTime). None if unreadable."""
+    import re
+    import subprocess
+
+    out = subprocess.run(
+        ["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    m = re.search(r'"HIDIdleTime" = (\d+)', out)
+    return int(m.group(1)) / 1e9 if m else None
+
+
+def display_held_by_others(assertions: str, own_pids: set[int]) -> bool:
+    """True if a process outside `own_pids` holds PreventUserIdleDisplaySleep in
+    `pmset -g assertions` output, e.g. a video playing: someone is watching, not idle."""
+    import re
+
+    for line in assertions.splitlines():
+        m = re.match(r"\s*pid (\d+)\(([^)]*)\): \[[^\]]*\] [\d:]+ PreventUserIdleDisplaySleep ", line)
+        if m and int(m.group(1)) not in own_pids:
+            return True
+    return False
+
+
+def other_display_assertion(own_pids: set[int]) -> bool:
+    import subprocess
+
+    out = subprocess.run(
+        ["/usr/bin/pmset", "-g", "assertions"], capture_output=True, text=True, check=False
+    ).stdout
+    return display_held_by_others(out, own_pids)
 
 
 def pid_runs(path: Path, needle: str) -> bool:

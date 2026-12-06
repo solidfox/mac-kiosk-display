@@ -45,9 +45,19 @@ ssh the-mac 'kiosk-ctl show https://example.com --until tonight'
 `--until` accepts `tonight` (23:59 local), `HH:MM`, unix seconds, or a duration
 in seconds. Display sleep is held with `caffeinate` until then.
 
+The kiosk is an ordinary window: Cmd-Tab, the Dock or Mission Control bring
+other apps in front of it, and a click or its Dock icon ("Kiosk") brings it back.
+While it is in front the Dock and menu bar hide and slide in at the screen edges.
+When another app is in front and nobody has touched the keyboard or mouse for 20 s,
+the page comes back to the front by itself, unless another app keeps the display
+awake (a video playing). Change the 20 s with
+`~/.local/state/mac-kiosk-display/config.json`: `{"front_idle_s": 120}`.
+While someone used the Mac in the last 2 minutes, or a video plays, a page's request to
+sleep the panel is ignored.
+
 A shown page survives restarts. The server checks every 15 s and, if the UI process
 is missing, shows the last page again: at login after a reboot or power cut, or after
-the UI crashes. `clear` or an expired `--until` stops that. For a wall display that
+the UI crashes or is quit. `clear` or an expired `--until` stops that. For a wall display that
 must come back after a blackout, also set `sudo pmset -a autorestart 1` and auto-login
 (which FileVault rules out).
 
